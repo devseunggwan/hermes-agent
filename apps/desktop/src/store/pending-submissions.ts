@@ -26,6 +26,8 @@ interface PendingSubmission {
   seen?: PendingSnapshotFence
   /** The snapshot's queued-row controls; carried to the card only, never journaled. */
   controls?: string[]
+  /** When a retirement was recorded (epoch ms), so it can be forgotten once no late snapshot can matter. */
+  retiredAt?: number
 }
 
 /** A canonical pending snapshot's place in its session's event order: the replay epoch and the
@@ -46,14 +48,28 @@ const parse = <T>(raw: null | string, fallback: T): T => {
   }
 }
 
-/** Every tracked/observed pending submission of one session, keyed by id. */
+// A retirement only guards against a late snapshot of the same admission (a delayed resume answer,
+// a replayed frame), which arrives while its session is being watched or resumed. A week is far
+// past that; without an age bound every send leaves a key for the life of the profile.
+const RETIRED_TTL_MS = 7 * 24 * 60 * 60 * 1000
+
+// A retirement written before `retiredAt` existed has no age to judge, so it counts as expired.
+const expiredRetirement = (entry: null | PendingSubmission | undefined, now: number) =>
+  entry?.status === 'retired' && !(typeof entry.retiredAt === 'number' && now - entry.retiredAt < RETIRED_TTL_MS)
+
+// Every key of one session starts with this: `entryKey` writes the JSON-quoted session first.
+const sessionKeyPrefix = (session: string) => `${ENTRY_PREFIX}[${JSON.stringify(session)},`
+
+/** Every tracked/observed pending submission of one session, keyed by id. Runs on every pending
+ *  snapshot, so another session's key is skipped by its name, never read or parsed. */
 export function readPendingSubmissions(session: string): Record<string, PendingSubmission> {
   const entries: Record<string, PendingSubmission> = { ...parse(window.localStorage.getItem(LEGACY_KEY), {} as Record<string, Record<string, PendingSubmission>>)[session] }
+  const prefix = sessionKeyPrefix(session)
 
   for (let index = 0; index < window.localStorage.length; index += 1) {
     const key = window.localStorage.key(index)
 
-    if (!key?.startsWith(ENTRY_PREFIX)) { continue }
+    if (!key?.startsWith(prefix)) { continue }
     const [owner, id] = parse(key.slice(ENTRY_PREFIX.length), [] as unknown[])
     const entry = parse<null | PendingSubmission>(window.localStorage.getItem(key), null)
 
@@ -64,7 +80,9 @@ export function readPendingSubmissions(session: string): Record<string, PendingS
 }
 
 /** Sessions the journal still holds an unsettled admission for (queued, started or unknown when
- *  last observed): the ones whose owner may have moved on while no window was watching. */
+ *  last observed): the ones whose owner may have moved on while no window was watching.
+ *  Runs once per gateway open over the whole journal, so it also drops expired retirements,
+ *  including those of sessions that will never see another snapshot. */
 export function journaledPendingSessions(): string[] {
   const sessions = new Set<string>()
   const unsettled = (entry: null | PendingSubmission | undefined) => Boolean(entry?.status && entry.status !== 'retired')
@@ -73,14 +91,22 @@ export function journaledPendingSessions(): string[] {
     if (Object.values(entries ?? {}).some(unsettled)) { sessions.add(session) }
   }
 
+  const expired: string[] = []
+  const now = Date.now()
+
   for (let index = 0; index < window.localStorage.length; index += 1) {
     const key = window.localStorage.key(index)
 
     if (!key?.startsWith(ENTRY_PREFIX)) { continue }
     const [owner] = parse(key.slice(ENTRY_PREFIX.length), [] as unknown[])
+    const entry = parse<null | PendingSubmission>(window.localStorage.getItem(key), null)
 
-    if (typeof owner === 'string' && unsettled(parse<null | PendingSubmission>(window.localStorage.getItem(key), null))) { sessions.add(owner) }
+    if (expiredRetirement(entry, now)) { expired.push(key) }
+    else if (typeof owner === 'string' && unsettled(entry)) { sessions.add(owner) }
   }
+
+  // After the walk: removing a key shifts the positions `key(index)` visits.
+  for (const key of expired) { window.localStorage.removeItem(key) }
 
   return [...sessions]
 }
@@ -301,10 +327,14 @@ function inOwnerOrder(entries: QueuedPromptEntry[], order: Map<string, number>):
 function updateKnownReceipts(known: Record<string, PendingSubmission>, value: RawReceipts, fence?: PendingSnapshotFence): void {
   // Only observed server records may be retired by their later absence. The retirement is kept
   // (text dropped) so a stale snapshot that still lists the admission cannot resurrect its card.
+  const now = Date.now()
+
   for (const [id, entry] of Object.entries(known)) {
     if (entry.status && entry.status !== 'retired' && !value.some(raw => raw?.admission_id === id) &&
         !predates(fence, entry.seen)) {
-      known[id] = { id, text: '', status: 'retired' }
+      known[id] = { id, text: '', status: 'retired', retiredAt: now }
+    } else if (expiredRetirement(entry, now)) {
+      delete known[id]
     }
   }
 
